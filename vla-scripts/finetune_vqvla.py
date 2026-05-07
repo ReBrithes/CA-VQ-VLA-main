@@ -133,7 +133,7 @@ class FinetuneConfig:
     use_action_type_pe: bool = True                                # Whether to use action type positional encoding
     use_time_pe: bool = True                                       # Whether to use temporal positional encoding
     use_state_conditioned_tokenizer: bool = False                  # Whether VQVAE tokenization uses proprio state
-    state_condition_dim: int = 8                                   # Proprio/state dimension used by the tokenizer
+    state_condition_dim: int = 9                                   # Proprio/state dimension used by the tokenizer
 
     # Model & Device Configuration
     vqvae_config_path: str = "train_vae/scripts/action_vqvae_config"                       # Path to VQVAE model configuration file

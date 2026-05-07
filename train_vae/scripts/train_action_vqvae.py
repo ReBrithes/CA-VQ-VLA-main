@@ -131,7 +131,7 @@ def get_args():
         default=False,
         help="condition VQ tokenizer encoding on proprio state",
     )
-    parser.add_argument("--state_condition_dim", default=8, type=int, help="proprio/state condition dimension")
+    parser.add_argument("--state_condition_dim", default=9, type=int, help="proprio/state condition dimension")
 
     parser.add_argument("--add_validation", action="store_true", default=False, help="add validation")
     parser.add_argument("--checkpoint_path", default=None, help="the path of checkpoint")

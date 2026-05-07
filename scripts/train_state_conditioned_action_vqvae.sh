@@ -7,7 +7,7 @@ VAE_MODEL_PATH=train_vae/scripts/action_vqvae_config
 OUTPUT_DIR=outputs/$TRAIN_DATASET_NAME/$WANDB_NAME
 BATCH_SIZE=1024
 STEPS=400000
-STATE_CONDITION_DIM=8
+STATE_CONDITION_DIM=9
 
 torchrun --nproc_per_node 1 \
     train_vae/scripts/train_action_vqvae.py \

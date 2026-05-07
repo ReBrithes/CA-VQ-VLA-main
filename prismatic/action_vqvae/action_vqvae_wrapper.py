@@ -19,7 +19,7 @@ class ActionVQVAELossWrapper(nn.Module):
         use_action_type_pe=False,
         use_time_pe=False,
         use_state_condition=False,
-        state_condition_dim=8,
+        state_condition_dim=9,
         resume=False,
         is_eval=False,
         **kwargs,
