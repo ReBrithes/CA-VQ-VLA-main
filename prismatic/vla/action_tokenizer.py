@@ -113,9 +113,9 @@ class VQVAEActionTokenizer:
             self.tokenizer.vocab_size - (self.offset * self.vqvae_model.vqvae.vqvae_groups + 1)
         )
 
-    def __call__(self, action: np.ndarray) -> Union[str, List[str]]:
+    def __call__(self, action: np.ndarray, state_condition=None) -> Union[str, List[str]]:
         """Clip & bin actions to *the last `n_bins` tokens* of the vocabulary (e.g., tokenizer.vocab[-256:])."""
-        discretized_action = self.vqvae_model.get_code(action)  # 1,4
+        discretized_action = self.vqvae_model.get_code(action, state_condition=state_condition)  # 1,4
         offsets = torch.tensor([0, self.offset * 1, self.offset * 2, self.offset * 3]).to(discretized_action.device)
         discretized_action = discretized_action + offsets
         # print(discretized_action)

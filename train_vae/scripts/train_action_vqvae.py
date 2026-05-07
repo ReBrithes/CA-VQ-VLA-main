@@ -125,6 +125,13 @@ def get_args():
 
     parser.add_argument("--use_action_type_pe", action="store_true", default=False, help="use action type pe")
     parser.add_argument("--use_time_pe", action="store_true", default=False, help="use time pe")
+    parser.add_argument(
+        "--use_state_conditioned_tokenizer",
+        action="store_true",
+        default=False,
+        help="condition VQ tokenizer encoding on proprio state",
+    )
+    parser.add_argument("--state_condition_dim", default=8, type=int, help="proprio/state condition dimension")
 
     parser.add_argument("--add_validation", action="store_true", default=False, help="add validation")
     parser.add_argument("--checkpoint_path", default=None, help="the path of checkpoint")
@@ -139,6 +146,8 @@ def build_model(args):
         vqvae_config_path,
         use_action_type_pe=args.use_action_type_pe,
         use_time_pe=args.use_time_pe,
+        use_state_condition=args.use_state_conditioned_tokenizer,
+        state_condition_dim=args.state_condition_dim,
         checkpoint_path=args.checkpoint_path,
         resume=args.resume_vqvae,
     )
@@ -171,7 +180,7 @@ def main(args):
 
     log_writer = None
 
-    batch_transform = RLDSActionBatchTransform()
+    batch_transform = RLDSActionBatchTransform(include_proprio=args.use_state_conditioned_tokenizer)
 
     training_dataset = VqVAERLDSDataset(
         args.data_root_dir,
@@ -179,7 +188,8 @@ def main(args):
         batch_transform,
         window_size=5,
         shuffle_buffer_size=200000,
-        only_action=True,
+        only_action=not args.use_state_conditioned_tokenizer,
+        load_proprio=args.use_state_conditioned_tokenizer,
         sample_ratio=1,
     )
 
@@ -196,7 +206,8 @@ def main(args):
         batch_transform,
         window_size=5,
         shuffle_buffer_size=200000,
-        only_action=True,
+        only_action=not args.use_state_conditioned_tokenizer,
+        load_proprio=args.use_state_conditioned_tokenizer,
     )
 
     val_dataloader = DataLoader(

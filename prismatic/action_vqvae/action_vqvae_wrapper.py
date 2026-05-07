@@ -18,6 +18,8 @@ class ActionVQVAELossWrapper(nn.Module):
         checkpoint_path=None,
         use_action_type_pe=False,
         use_time_pe=False,
+        use_state_condition=False,
+        state_condition_dim=8,
         resume=False,
         is_eval=False,
         **kwargs,
@@ -32,6 +34,8 @@ class ActionVQVAELossWrapper(nn.Module):
             self.vqvae = ActionVQVAEPE.from_config(f"{model_path}/config_time_pe.json")
         else:
             self.vqvae = ActionVQVAE.from_config(f"{model_path}/config.json")
+        if use_state_condition:
+            self.vqvae.enable_state_conditioning(state_condition_dim)
         self.token_num = self.vqvae.vqvae_groups
 
         if resume:
@@ -59,6 +63,11 @@ class ActionVQVAELossWrapper(nn.Module):
         if "model" in checkpoint:
             checkpoint = checkpoint["model"]
 
+        condition_weight_key = "vqvae.state_condition_proj.1.weight"
+        if condition_weight_key in checkpoint and self.vqvae.state_condition_proj is None:
+            condition_dim = checkpoint[condition_weight_key].shape[-1]
+            self.vqvae.enable_state_conditioning(condition_dim)
+
         vqvae_checkpoint = OrderedDict()
 
         for key in checkpoint.keys():
@@ -70,13 +79,15 @@ class ActionVQVAELossWrapper(nn.Module):
         vqvae_ckpt_load_result = self.vqvae.load_state_dict(vqvae_checkpoint, strict=True)
         print(f"Load vae checkpoint from {checkpoint_path}, load result: {vqvae_ckpt_load_result}")
 
-    def forward(self, act, robot_type=None, frequency=None):
-        commit_loss, recon_loss, loss = self.vqvae(act, robot_type=robot_type, frequency=frequency, return_dict=False)
+    def forward(self, act, state_condition=None, robot_type=None, frequency=None):
+        commit_loss, recon_loss, loss = self.vqvae(
+            act, state_condition=state_condition, robot_type=robot_type, frequency=frequency, return_dict=False
+        )
         return commit_loss, recon_loss, loss
 
-    def get_code(self, x):
+    def get_code(self, x, state_condition=None):
         with torch.no_grad():
-            latents = self.vqvae.encode(x).latents
+            latents = self.vqvae.encode(x, state_condition=state_condition).latents
             B = latents.shape[0]  # B
             state_rep_flat = latents.view(latents.size(0), -1, latents.size(1))
             state_rep_flat, vq_code, vq_loss_state = self.vqvae.vq_layer(state_rep_flat)

@@ -59,7 +59,8 @@ def train_action_vqvae(
         batch = next(train_dataloader_iterator)  # B,5,7
         with torch.cuda.amp.autocast(enabled=True, dtype=_dtype):
             act = batch["actions"]
-            commit_loss, rec_loss, total_loss = model(act)
+            state_condition = batch.get("state_condition")
+            commit_loss, rec_loss, total_loss = model(act, state_condition=state_condition)
 
         loss_log = {"commit_loss": commit_loss, "rec_loss": rec_loss}
 
@@ -166,8 +167,9 @@ def val_action_vqvae(model, val_dataloader, val_steps):
     total_val_num_batch = 0
     for val_batch_idx, val_batch in enumerate(val_dataloader):
         val_act = val_batch["actions"]
+        val_state_condition = val_batch.get("state_condition")
         with torch.no_grad():
-            val_commit_loss, val_rec_loss, val_total_loss = model(val_act)
+            val_commit_loss, val_rec_loss, val_total_loss = model(val_act, state_condition=val_state_condition)
         total_val_num_batch += val_act.shape[0]
         total_val_loss += val_rec_loss.mean().item() * val_act.shape[0]
         if (val_batch_idx + 1) == val_steps:
