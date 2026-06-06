@@ -49,6 +49,7 @@ dependencies = [
     "torchaudio==2.2.0",
     "transformers==4.40.1",
     "wandb",
+    "openai>=1.0.0",
     "tensorflow==2.15.0",
     "tensorflow_datasets==4.9.3",
     "tensorflow_graphics==2021.12.3",

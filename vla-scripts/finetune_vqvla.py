@@ -132,6 +132,9 @@ class FinetuneConfig:
     checkpoint_path: str = "/path/to/checkpoint"                    # Path to pre-trained VQVAE checkpoint
     use_action_type_pe: bool = True                                # Whether to use action type positional encoding
     use_time_pe: bool = True                                       # Whether to use temporal positional encoding
+    use_state_conditioned_tokenizer: bool = False                  # Whether VQVAE tokenization uses proprio state
+    state_condition_dim: int = 9                                   # Proprio/state dimension used by the tokenizer
+    zero_anchor_state_condition: bool = True                       # Keep zero proprio mapped to zero residual in tokenizer
 
     # Model & Device Configuration
     vqvae_config_path: str = "train_vae/scripts/action_vqvae_config"                       # Path to VQVAE model configuration file
@@ -160,6 +163,8 @@ def finetune(cfg: FinetuneConfig) -> None:
         exp_id += f"+lora-r{cfg.lora_rank}+dropout-{cfg.lora_dropout}"
     if cfg.use_quantization:
         exp_id += "+q-4bit"
+    if cfg.use_state_conditioned_tokenizer:
+        exp_id += "+statecond"
     if cfg.run_id_note is not None:
         exp_id += f"--{cfg.run_id_note}"
     if cfg.image_aug:
@@ -204,6 +209,9 @@ def finetune(cfg: FinetuneConfig) -> None:
         checkpoint_path=cfg.checkpoint_path,
         use_action_type_pe=cfg.use_action_type_pe,
         use_time_pe=cfg.use_time_pe,
+        use_state_condition=cfg.use_state_conditioned_tokenizer,
+        state_condition_dim=cfg.state_condition_dim,
+        zero_anchor_state_condition=cfg.zero_anchor_state_condition,
         freeze=True,
         is_eval=True,
     )
@@ -267,6 +275,8 @@ def finetune(cfg: FinetuneConfig) -> None:
         processor.tokenizer,
         image_transform=processor.image_processor.apply_transform,
         prompt_builder_fn=PurePromptBuilder if "v01" not in cfg.vla_path else VicunaV15ChatPromptBuilder,
+        image_window_size=cfg.image_window_size,
+        use_state_condition=cfg.use_state_conditioned_tokenizer,
     )
     vla_dataset = RLDSDataset(
         cfg.data_root_dir,
@@ -276,6 +286,8 @@ def finetune(cfg: FinetuneConfig) -> None:
         shuffle_buffer_size=cfg.shuffle_buffer_size,
         image_aug=cfg.image_aug,
         window_size=cfg.window_size,
+        image_window_size=cfg.image_window_size,
+        load_proprio=cfg.use_state_conditioned_tokenizer,
     )
     # [Important] Save Dataset Statistics =>> used to de-normalize actions for inference!
     if distributed_state.is_main_process:

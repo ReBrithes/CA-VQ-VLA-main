@@ -86,6 +86,12 @@ def get_args():
     # Dataset parameters
     parser.add_argument("--output_dir", default="", help="path where to save, empty for no saving")
     parser.add_argument(
+        "--shuffle_buffer_size",
+        default=200000,
+        type=int,
+        help="RLDS shuffle buffer size. Smaller values are useful for smoke runs and watcher-launched jobs.",
+    )
+    parser.add_argument(
         "--image_mix_ratio", default=0.1, type=float, help="The image data proportion in the training batch"
     )
 
@@ -125,9 +131,149 @@ def get_args():
 
     parser.add_argument("--use_action_type_pe", action="store_true", default=False, help="use action type pe")
     parser.add_argument("--use_time_pe", action="store_true", default=False, help="use time pe")
+    parser.add_argument(
+        "--use_state_conditioned_tokenizer",
+        action="store_true",
+        default=False,
+        help="condition VQ tokenizer encoding on proprio state",
+    )
+    parser.add_argument("--state_condition_dim", default=9, type=int, help="proprio/state condition dimension")
+    parser.add_argument(
+        "--zero_init_state_condition",
+        action="store_true",
+        default=False,
+        help=(
+            "Initialize the state-conditioning projection as a zero residual branch. "
+            "Useful when warm-starting from an unconditioned tokenizer checkpoint."
+        ),
+    )
+    parser.add_argument(
+        "--zero_anchor_state_condition",
+        action="store_true",
+        default=False,
+        help=(
+            "Anchor the state-conditioning residual so zero state always maps to zero residual. "
+            "This prevents the state branch from learning a global offset that shifts all tokenizer codes."
+        ),
+    )
+    parser.add_argument(
+        "--train_state_condition_only",
+        action="store_true",
+        default=False,
+        help=(
+            "Freeze the tokenizer backbone and only train the state-conditioning projection. "
+            "Useful for isolating whether state conditioning itself is helpful before updating the full tokenizer."
+        ),
+    )
+    parser.add_argument(
+        "--use_adaptive_token_granularity",
+        action="store_true",
+        default=False,
+        help=(
+            "Train the residual VQ tokenizer with structured quantizer dropout so decoded actions remain valid "
+            "when only a coarse subset of VQ groups is active."
+        ),
+    )
+    parser.add_argument(
+        "--adaptive_min_vq_groups",
+        default=1,
+        type=int,
+        help="Minimum number of residual VQ groups kept active during adaptive-granularity tokenizer training.",
+    )
+    parser.add_argument(
+        "--adaptive_dropout_multiple_of",
+        default=1,
+        type=int,
+        help="Round sampled active VQ groups to this multiple for structured quantizer dropout.",
+    )
+    parser.add_argument(
+        "--train_adaptive_decoder_only",
+        action="store_true",
+        default=False,
+        help=(
+            "For adaptive-granularity warm-starts, freeze encoder/codebook/state branch and train only the decoder. "
+            "This keeps token assignments aligned while teaching the decoder to handle dropped VQ groups."
+        ),
+    )
+    parser.add_argument(
+        "--use_dynamics_consistency",
+        action="store_true",
+        default=False,
+        help="Add a frozen forward-dynamics consistency loss on decoded action chunks.",
+    )
+    parser.add_argument(
+        "--dynamics_model_path",
+        default=None,
+        help="Checkpoint path for the frozen forward dynamics model.",
+    )
+    parser.add_argument(
+        "--dynamics_loss_weight",
+        default=0.05,
+        type=float,
+        help="Weight for the dynamics consistency loss.",
+    )
+    parser.add_argument("--dynamics_state_dim", default=9, type=int, help="proprio/state dimension")
+    parser.add_argument("--dynamics_action_dim", default=7, type=int, help="action dimension")
+    parser.add_argument(
+        "--dynamics_action_chunk_size",
+        default=5,
+        type=int,
+        help="action chunk size consumed by the dynamics model",
+    )
+    parser.add_argument("--dynamics_hidden_dim", default=256, type=int, help="forward dynamics MLP hidden size")
+    parser.add_argument("--dynamics_num_layers", default=3, type=int, help="forward dynamics MLP depth")
+    parser.add_argument(
+        "--dynamics_state_loss_mask",
+        default="",
+        help=(
+            "Optional comma-separated mask over proprio dimensions for dynamics MSE. "
+            "For LIBERO-90 state [eef6, pad1, gripper2], use 1,1,1,1,1,1,0,1,1."
+        ),
+    )
+    parser.add_argument(
+        "--state_condition_reg_weight",
+        default=0.0,
+        type=float,
+        help="Optional L2 penalty on the state-conditioning residual to reduce token-assignment drift.",
+    )
+    parser.add_argument(
+        "--state_condition_anchor_weight",
+        default=0.0,
+        type=float,
+        help=(
+            "Optional MSE penalty that keeps the state-conditioning residual close to its warm-start value. "
+            "This is useful for dynamics-aware calibration because it preserves VLA token alignment."
+        ),
+    )
+    parser.add_argument(
+        "--dynamics_predict_delta",
+        action="store_true",
+        default=True,
+        help="Make the dynamics model predict proprio delta instead of absolute next proprio.",
+    )
+    parser.add_argument(
+        "--no_dynamics_predict_delta",
+        action="store_false",
+        dest="dynamics_predict_delta",
+        help="Make the dynamics model directly predict absolute next proprio.",
+    )
+    parser.add_argument(
+        "--dynamics_target_offset",
+        default=-1,
+        type=int,
+        help="Future proprio offset used as the dynamics target; -1 means the end of the action chunk.",
+    )
 
     parser.add_argument("--add_validation", action="store_true", default=False, help="add validation")
     parser.add_argument("--checkpoint_path", default=None, help="the path of checkpoint")
+    parser.add_argument(
+        "--init_from_checkpoint_path",
+        default=None,
+        help=(
+            "Warm-start tokenizer weights from a checkpoint without resuming optimizer or global step. "
+            "This is loaded non-strictly so new modules, such as state conditioning, can be initialized fresh."
+        ),
+    )
     parser.add_argument("--resume_vqvae", action="store_true", default=False, help="Resume VQVAE from a checkpoint. The starting point is determined by the checkpoint filename format: checkpoint-{steps}.pth")
     return parser.parse_args()
 
@@ -139,6 +285,28 @@ def build_model(args):
         vqvae_config_path,
         use_action_type_pe=args.use_action_type_pe,
         use_time_pe=args.use_time_pe,
+        use_state_condition=args.use_state_conditioned_tokenizer,
+        state_condition_dim=args.state_condition_dim,
+        init_from_checkpoint_path=args.init_from_checkpoint_path,
+        zero_init_state_condition=args.zero_init_state_condition,
+        zero_anchor_state_condition=args.zero_anchor_state_condition,
+        train_state_condition_only=args.train_state_condition_only,
+        use_adaptive_token_granularity=args.use_adaptive_token_granularity,
+        adaptive_min_vq_groups=args.adaptive_min_vq_groups,
+        adaptive_dropout_multiple_of=args.adaptive_dropout_multiple_of,
+        train_adaptive_decoder_only=args.train_adaptive_decoder_only,
+        use_dynamics_consistency=args.use_dynamics_consistency,
+        dynamics_model_path=args.dynamics_model_path,
+        dynamics_loss_weight=args.dynamics_loss_weight,
+        dynamics_state_dim=args.dynamics_state_dim,
+        dynamics_action_dim=args.dynamics_action_dim,
+        dynamics_action_chunk_size=args.dynamics_action_chunk_size,
+        dynamics_hidden_dim=args.dynamics_hidden_dim,
+        dynamics_num_layers=args.dynamics_num_layers,
+        dynamics_predict_delta=args.dynamics_predict_delta,
+        dynamics_state_loss_mask=args.dynamics_state_loss_mask,
+        state_condition_reg_weight=args.state_condition_reg_weight,
+        state_condition_anchor_weight=args.state_condition_anchor_weight,
         checkpoint_path=args.checkpoint_path,
         resume=args.resume_vqvae,
     )
@@ -171,15 +339,22 @@ def main(args):
 
     log_writer = None
 
-    batch_transform = RLDSActionBatchTransform()
+    needs_proprio = args.use_state_conditioned_tokenizer or args.use_dynamics_consistency
+    batch_transform = RLDSActionBatchTransform(
+        include_proprio=needs_proprio,
+        include_dynamics_targets=args.use_dynamics_consistency,
+    )
 
     training_dataset = VqVAERLDSDataset(
         args.data_root_dir,
         args.train_dataset_name,
         batch_transform,
-        window_size=5,
-        shuffle_buffer_size=200000,
-        only_action=True,
+        window_size=args.dynamics_action_chunk_size,
+        shuffle_buffer_size=args.shuffle_buffer_size,
+        only_action=not needs_proprio,
+        load_proprio=needs_proprio,
+        include_future_proprio=args.use_dynamics_consistency,
+        future_proprio_offset=args.dynamics_target_offset,
         sample_ratio=1,
     )
 
@@ -194,9 +369,12 @@ def main(args):
         args.data_root_dir,
         args.val_dataset_name,
         batch_transform,
-        window_size=5,
-        shuffle_buffer_size=200000,
-        only_action=True,
+        window_size=args.dynamics_action_chunk_size,
+        shuffle_buffer_size=args.shuffle_buffer_size,
+        only_action=not needs_proprio,
+        load_proprio=needs_proprio,
+        include_future_proprio=args.use_dynamics_consistency,
+        future_proprio_offset=args.dynamics_target_offset,
     )
 
     val_dataloader = DataLoader(

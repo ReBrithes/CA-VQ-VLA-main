@@ -147,9 +147,6 @@ dmypy.json
 # Caches and Datasets
 cache/
 data/
-dataset/
-datasets/
-debug_remote_frames*/
 
 # Rollout videos and wandb logs
 rollouts/
@@ -159,16 +156,18 @@ outputs/
 
 logs/
 runs/
-runs_*/
-adapter_*/
-adapter-tmp*/
-adapter_tmp*/
 
 third_party/
 
 adapter-tmp/
-
-# Model checkpoints / large binary artifacts
+dataset/
+datasets/
+!prismatic/vla/datasets/
+!prismatic/vla/datasets/**
+runs_*/
+adapter_*/
+adapter-tmp*/
+adapter_tmp*/
 *.ckpt
 *.pth
 *.pt
@@ -176,7 +175,8 @@ adapter-tmp/
 *.safetensors
 *.onnx
 *.h5
-
-# Local paper copies / extracted copyrighted text
-*.pdf
-paper_extracted.txt
+*.bak
+*.bak_*
+*.patch
+*.diff
+MUJOCO_LOG.TXT

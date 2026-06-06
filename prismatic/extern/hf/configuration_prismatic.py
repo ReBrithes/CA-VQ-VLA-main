@@ -162,17 +162,20 @@ class ConvVLAConfig(PrismaticConfig):
         vq_layer_group: int = 4,
         window_size: int = 5,
         action_chunk_size: int = 1,
+        zero_anchor_state_condition: bool = True,
         **kwargs: str,
     ) -> None:
         self.norm_stats, self.codebook_size, self.n_action_bins = norm_stats, codebook_size, n_action_bins
         self.output_token_num = vq_layer_group
         self.action_chunk_size = action_chunk_size
+        self.zero_anchor_state_condition = zero_anchor_state_condition
 
         self.vqvae_model = ActionVQVAELossWrapper(
             "train_vae/scripts/action_vqvae_config",
             is_eval=True,
             use_action_type_pe=True,
             use_time_pe=True,
+            zero_anchor_state_condition=zero_anchor_state_condition,
         )
 
         super().__init__(**kwargs)
