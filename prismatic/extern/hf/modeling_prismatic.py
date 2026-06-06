@@ -13,6 +13,7 @@ References [LLaVa, IDEFICS-2]:
 """
 
 import logging
+import os
 from dataclasses import dataclass
 from functools import partial
 from typing import Any, Callable, ClassVar, Dict, List, Optional, Tuple, Union
@@ -588,6 +589,125 @@ class VQVAEVLAForActionPrediction(OpenVLAForActionPrediction):
         self.vqvae_model = config.vqvae_model
         self.output_token_num = config.output_token_num
         self.action_chunk_size = config.action_chunk_size
+        self._adaptive_group_log_count = 0
+        self.last_adaptive_active_vq_groups = []
+        self.last_adaptive_group_diagnostics = []
+        self.adaptive_group_total = 0
+        self.adaptive_group_count = 0
+        self.adaptive_group_histogram = {}
+
+    def _record_adaptive_group_usage(self, active_groups: List[int], diagnostics: List[Any]) -> None:
+        self.last_adaptive_active_vq_groups = list(active_groups)
+        self.last_adaptive_group_diagnostics = diagnostics
+        for active_group_count in active_groups:
+            active_group_count = int(active_group_count)
+            self.adaptive_group_total += active_group_count
+            self.adaptive_group_count += 1
+            self.adaptive_group_histogram[active_group_count] = (
+                self.adaptive_group_histogram.get(active_group_count, 0) + 1
+            )
+
+    def _normalized_action_entropy(self, score: torch.Tensor, group_idx: int, codebook_size: int) -> float:
+        vocab_high = self.vocab_size - codebook_size * group_idx
+        vocab_low = vocab_high - codebook_size
+        vocab_low = max(0, min(vocab_low, score.shape[-1]))
+        vocab_high = max(0, min(vocab_high, score.shape[-1]))
+        if vocab_low >= vocab_high:
+            return 1.0
+        logits = score[..., vocab_low:vocab_high].float()
+        log_probs = torch.log_softmax(logits, dim=-1)
+        probs = log_probs.exp()
+        entropy = -(probs * log_probs).sum(dim=-1)
+        return float((entropy / max(np.log(codebook_size), 1e-8)).mean().item())
+
+    def _active_groups_from_scores(
+        self,
+        generation_scores,
+        min_groups: int,
+        max_groups: Optional[int],
+        entropy_low: float,
+        entropy_high: float,
+    ) -> List[int]:
+        token_num = self.output_token_num
+        codebook_size = self.vqvae_model.vqvae.vqvae_n_embed
+        min_groups = max(1, min(int(min_groups), token_num))
+        max_groups = token_num if max_groups is None or max_groups <= 0 else min(int(max_groups), token_num)
+        max_groups = max(min_groups, max_groups)
+
+        if generation_scores is None:
+            active_groups = [max_groups] * self.action_chunk_size
+            diagnostics = [("missing_scores", max_groups)]
+            self._record_adaptive_group_usage(active_groups, diagnostics)
+            return active_groups
+
+        token_scores = list(generation_scores)[-token_num * self.action_chunk_size :]
+        active_groups = []
+        diagnostics = []
+        for chunk_idx in range(self.action_chunk_size):
+            chunk_scores = token_scores[chunk_idx * token_num : (chunk_idx + 1) * token_num]
+            if len(chunk_scores) == 0:
+                active_groups.append(max_groups)
+                diagnostics.append((chunk_idx, max_groups, []))
+                continue
+            entropies = [
+                self._normalized_action_entropy(score, group_idx, codebook_size)
+                for group_idx, score in enumerate(chunk_scores)
+            ]
+            uncertainty_source = os.environ.get("VQVLA_ADAPTIVE_UNCERTAINTY_SOURCE", "coarse").lower()
+            if uncertainty_source == "all":
+                uncertainty_entropies = entropies
+            else:
+                uncertainty_source = "coarse"
+                uncertainty_entropies = entropies[:min_groups]
+
+            uncertainty_reducer = os.environ.get("VQVLA_ADAPTIVE_UNCERTAINTY_REDUCER", "mean").lower()
+            if uncertainty_reducer == "max":
+                uncertainty = max(uncertainty_entropies)
+            else:
+                uncertainty_reducer = "mean"
+                uncertainty = float(np.mean(uncertainty_entropies))
+
+            if entropy_high <= entropy_low:
+                scaled_uncertainty = uncertainty
+            else:
+                scaled_uncertainty = (uncertainty - entropy_low) / (entropy_high - entropy_low)
+            scaled_uncertainty = float(np.clip(scaled_uncertainty, 0.0, 1.0))
+
+            active_group_delta = scaled_uncertainty * (max_groups - min_groups)
+            active_group_rounding = os.environ.get("VQVLA_ADAPTIVE_GROUP_ROUNDING", "round").lower()
+            if active_group_rounding == "ceil":
+                active_group_delta = np.ceil(active_group_delta)
+            elif active_group_rounding == "floor":
+                active_group_delta = np.floor(active_group_delta)
+            else:
+                active_group_rounding = "round"
+                active_group_delta = np.floor(active_group_delta + 0.5)
+            active_group_count = min_groups + int(active_group_delta)
+            active_group_count = int(np.clip(active_group_count, min_groups, max_groups))
+            active_groups.append(active_group_count)
+            diagnostics.append(
+                (
+                    chunk_idx,
+                    active_group_count,
+                    [round(entropy, 4) for entropy in entropies],
+                    uncertainty_source,
+                    uncertainty_reducer,
+                    active_group_rounding,
+                    round(uncertainty, 4),
+                )
+            )
+
+        if os.environ.get("VQVLA_LOG_ADAPTIVE_GROUPS", "").lower() in {"1", "true", "yes"}:
+            log_limit = int(os.environ.get("VQVLA_LOG_ADAPTIVE_GROUPS_LIMIT", "20"))
+            if self._adaptive_group_log_count < log_limit:
+                print(
+                    "[adaptive-granularity] "
+                    f"active_groups={active_groups}, diagnostics={diagnostics}",
+                    flush=True,
+                )
+                self._adaptive_group_log_count += 1
+        self._record_adaptive_group_usage(active_groups, diagnostics)
+        return active_groups
 
     def predict_action(
         self,
@@ -595,6 +715,11 @@ class VQVAEVLAForActionPrediction(OpenVLAForActionPrediction):
         unnorm_key: Optional[str] = None,
         robot_type=None,
         control_frequency=None,
+        use_adaptive_granularity: bool = False,
+        adaptive_min_vq_groups: int = 1,
+        adaptive_max_vq_groups: Optional[int] = None,
+        adaptive_entropy_low: float = 0.2,
+        adaptive_entropy_high: float = 0.8,
         **kwargs: str,
     ):  # -> np.ndarray:
         """Thin wrapper around .generate() that decodes predicted actions and unnormalizes them."""
@@ -606,21 +731,45 @@ class VQVAEVLAForActionPrediction(OpenVLAForActionPrediction):
             )
         # input_ids 1*26
         # Run VLA inference
-        generated_ids = self.generate(input_ids, max_new_tokens=self.output_token_num, **kwargs)  # 1*33
+        output_token_count = self.output_token_num * self.action_chunk_size
+        generate_kwargs = dict(kwargs)
+        if use_adaptive_granularity:
+            generate_kwargs["return_dict_in_generate"] = True
+            generate_kwargs["output_scores"] = True
+
+        generation_output = self.generate(input_ids, max_new_tokens=output_token_count, **generate_kwargs)  # 1*33
+        if use_adaptive_granularity:
+            generated_ids = generation_output.sequences
+            active_vq_groups = self._active_groups_from_scores(
+                generation_output.scores,
+                adaptive_min_vq_groups,
+                adaptive_max_vq_groups,
+                adaptive_entropy_low,
+                adaptive_entropy_high,
+            )
+        else:
+            generated_ids = generation_output
+            active_vq_groups = [self.output_token_num] * self.action_chunk_size
+            self.last_adaptive_active_vq_groups = list(active_vq_groups)
+            self.last_adaptive_group_diagnostics = []
         # Extract predicted action tokens and translate into (normalized) continuous actions
         predicted_action_token_ids = (
-            generated_ids[0, -self.output_token_num * self.action_chunk_size :].cpu().numpy()
+            generated_ids[0, -output_token_count:].cpu().numpy()
         )  # (4,)
         predicted_action_token_ids = predicted_action_token_ids.reshape(self.action_chunk_size, self.output_token_num)
         all_actions = []
-        for chunk_tokens in predicted_action_token_ids:
+        for chunk_idx, chunk_tokens in enumerate(predicted_action_token_ids):
             discretized_actions = self.vocab_size - chunk_tokens - 1
             offset = self.vqvae_model.vqvae.vqvae_n_embed
-            offsets = np.array([0, -offset * 1, -offset * 2, -offset * 3])
+            offsets = -offset * np.arange(self.vqvae_model.token_num)
             discretized_actions = discretized_actions.reshape(-1, self.vqvae_model.token_num)  # b,2
             discretized_actions = discretized_actions + offsets
-            discretized_actions = np.clip(discretized_actions, a_min=0, a_max=offset - 1)
-            discretized_actions = torch.from_numpy(discretized_actions).to(self.vqvae_model.device)
+            active_groups = active_vq_groups[chunk_idx]
+            if active_groups < self.vqvae_model.token_num:
+                discretized_actions[:, active_groups:] = -1
+            valid_codes = discretized_actions >= 0
+            discretized_actions = np.where(valid_codes, np.clip(discretized_actions, 0, offset - 1), -1)
+            discretized_actions = torch.from_numpy(discretized_actions).long().to(self.vqvae_model.device)
 
             actions_code = self.vqvae_model.draw_code_forward(discretized_actions)
             robot_type, control_frequency = EVAL_TASK_TO_CONDITION[unnorm_key]

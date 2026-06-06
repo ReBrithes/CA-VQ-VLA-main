@@ -107,6 +107,12 @@ class ActionVQVAE(ModelMixin, ConfigMixin):
             kmeans_init=True,
             # sync_codebook = False, # important! if not set, loss will be different when the number of gpus are different
         )
+        self.state_condition_dim = 0
+        self.state_condition_proj = None
+        self.last_state_condition_residual = None
+        self.zero_anchor_state_condition = False
+        self.freeze_codebook_updates = False
+        self.adaptive_min_vq_groups = self.vqvae_groups
 
         self.apply(self._init_weights)
 
@@ -122,6 +128,49 @@ class ActionVQVAE(ModelMixin, ConfigMixin):
             nn.init.constant_(m.bias, 0)
             nn.init.constant_(m.weight, 1.0)
 
+    def enable_state_conditioning(self, condition_dim: int):
+        if condition_dim <= 0:
+            return
+        self.state_condition_dim = condition_dim
+        self.state_condition_proj = nn.Sequential(
+            nn.LayerNorm(condition_dim),
+            nn.Linear(condition_dim, self.vq_embed_dim),
+        )
+        self.state_condition_proj.apply(self._init_weights)
+
+    def enable_adaptive_granularity(self, min_vq_groups: int = 1, dropout_multiple_of: int = 1):
+        min_vq_groups = max(1, min(int(min_vq_groups), self.vqvae_groups))
+        dropout_multiple_of = max(1, int(dropout_multiple_of))
+        self.adaptive_min_vq_groups = min_vq_groups
+        self.vq_layer.quantize_dropout = min_vq_groups < self.vqvae_groups
+        self.vq_layer.quantize_dropout_cutoff_index = min_vq_groups - 1
+        self.vq_layer.quantize_dropout_multiple_of = dropout_multiple_of
+
+    def _prepare_state_condition(self, state_condition, dtype):
+        self.last_state_condition_residual = None
+        if self.state_condition_proj is None or state_condition is None:
+            return None
+        if not torch.is_tensor(state_condition):
+            state_condition = get_tensor(state_condition, self.device)
+        state_condition = state_condition.to(self.device)
+        if state_condition.ndimension() == 3:
+            state_condition = state_condition[:, -1, :]
+        elif state_condition.ndimension() == 1:
+            state_condition = state_condition.unsqueeze(0)
+        if state_condition.shape[-1] != self.state_condition_dim:
+            raise ValueError(
+                f"Expected state condition dim {self.state_condition_dim}, got {state_condition.shape[-1]}."
+            )
+        projected_state = self.state_condition_proj(state_condition.to(dtype=dtype))
+        if not self.zero_anchor_state_condition:
+            self.last_state_condition_residual = projected_state
+            return projected_state
+
+        zero_state = torch.zeros_like(state_condition, device=state_condition.device, dtype=dtype)
+        residual = projected_state - self.state_condition_proj(zero_state)
+        self.last_state_condition_residual = residual
+        return residual
+
     def preprocess(self, state):
         if not torch.is_tensor(state):
             state = get_tensor(state, self.device)
@@ -131,11 +180,14 @@ class ActionVQVAE(ModelMixin, ConfigMixin):
         return state.to(self.device)  # .to(self.device)
 
     @apply_forward_hook
-    def encode(self, x: torch.Tensor, return_dict: bool = True) -> VQEncoderOutput:
+    def encode(self, x: torch.Tensor, state_condition=None, return_dict: bool = True) -> VQEncoderOutput:
         x = self.preprocess(x)
         h = self.encoder(x)
         # h = self.quant_conv(h)
         h = h.reshape(h.shape[0], -1)
+        condition = self._prepare_state_condition(state_condition, h.dtype)
+        if condition is not None:
+            h = h + condition
         if not return_dict:
             return (h,)
 
@@ -157,7 +209,13 @@ class ActionVQVAE(ModelMixin, ConfigMixin):
         return dec  # , commit_loss
 
     def forward(
-        self, sample: torch.Tensor, robot_type=None, frequency=None, return_dict: bool = True
+        self,
+        sample: torch.Tensor,
+        state_condition=None,
+        robot_type=None,
+        frequency=None,
+        return_dict: bool = True,
+        return_decoded: bool = False,
     ) -> Union[DecoderOutput, Tuple[torch.Tensor, ...]]:
         r"""
         Args:
@@ -171,17 +229,21 @@ class ActionVQVAE(ModelMixin, ConfigMixin):
                 plain `tuple` is returned.
         """
         sample = sample.to(self.device, dtype=torch.bfloat16)
-        latents = self.encode(sample).latents
+        latents = self.encode(sample, state_condition=state_condition).latents
 
         B = latents.shape[0]  # B
         state_rep_flat = latents.view(latents.size(0), -1, latents.size(1))
-        state_rep_flat, vq_code, vq_loss_state = self.vq_layer(state_rep_flat)
+        state_rep_flat, vq_code, vq_loss_state = self.vq_layer(
+            state_rep_flat, freeze_codebook=self.freeze_codebook_updates
+        )
         state_vq = state_rep_flat.view(B, -1)
         dec = self.decode(state_vq, robot_type, frequency)
 
         recon_loss = torch.nn.MSELoss()(sample, dec)
         vq_loss_state = torch.sum(vq_loss_state)
         loss = recon_loss + vq_loss_state * 5
+        if return_decoded:
+            return vq_loss_state, recon_loss, loss, dec
         return vq_loss_state, recon_loss, loss
 
 
@@ -301,6 +363,12 @@ class ActionVQVAEPE(ModelMixin, ConfigMixin):
             kmeans_init=True,
             # sync_codebook = False, # important! if not set, loss will be different when the number of gpus are different
         )
+        self.state_condition_dim = 0
+        self.state_condition_proj = None
+        self.last_state_condition_residual = None
+        self.zero_anchor_state_condition = False
+        self.freeze_codebook_updates = False
+        self.adaptive_min_vq_groups = self.vqvae_groups
 
         self.apply(self._init_weights)
 
@@ -315,6 +383,49 @@ class ActionVQVAEPE(ModelMixin, ConfigMixin):
         elif isinstance(m, (nn.LayerNorm, nn.GroupNorm)):
             nn.init.constant_(m.bias, 0)
             nn.init.constant_(m.weight, 1.0)
+
+    def enable_state_conditioning(self, condition_dim: int):
+        if condition_dim <= 0:
+            return
+        self.state_condition_dim = condition_dim
+        self.state_condition_proj = nn.Sequential(
+            nn.LayerNorm(condition_dim),
+            nn.Linear(condition_dim, self.vq_embed_dim),
+        )
+        self.state_condition_proj.apply(self._init_weights)
+
+    def enable_adaptive_granularity(self, min_vq_groups: int = 1, dropout_multiple_of: int = 1):
+        min_vq_groups = max(1, min(int(min_vq_groups), self.vqvae_groups))
+        dropout_multiple_of = max(1, int(dropout_multiple_of))
+        self.adaptive_min_vq_groups = min_vq_groups
+        self.vq_layer.quantize_dropout = min_vq_groups < self.vqvae_groups
+        self.vq_layer.quantize_dropout_cutoff_index = min_vq_groups - 1
+        self.vq_layer.quantize_dropout_multiple_of = dropout_multiple_of
+
+    def _prepare_state_condition(self, state_condition, dtype):
+        self.last_state_condition_residual = None
+        if self.state_condition_proj is None or state_condition is None:
+            return None
+        if not torch.is_tensor(state_condition):
+            state_condition = get_tensor(state_condition, self.device)
+        state_condition = state_condition.to(self.device)
+        if state_condition.ndimension() == 3:
+            state_condition = state_condition[:, -1, :]
+        elif state_condition.ndimension() == 1:
+            state_condition = state_condition.unsqueeze(0)
+        if state_condition.shape[-1] != self.state_condition_dim:
+            raise ValueError(
+                f"Expected state condition dim {self.state_condition_dim}, got {state_condition.shape[-1]}."
+            )
+        projected_state = self.state_condition_proj(state_condition.to(dtype=dtype))
+        if not self.zero_anchor_state_condition:
+            self.last_state_condition_residual = projected_state
+            return projected_state
+
+        zero_state = torch.zeros_like(state_condition, device=state_condition.device, dtype=dtype)
+        residual = projected_state - self.state_condition_proj(zero_state)
+        self.last_state_condition_residual = residual
+        return residual
 
     def apply_action_type_emb(self, action):
         if action.ndim == 3:
@@ -347,11 +458,14 @@ class ActionVQVAEPE(ModelMixin, ConfigMixin):
         return action  # .to(self.device)
 
     @apply_forward_hook
-    def encode(self, x: torch.Tensor, return_dict: bool = True) -> VQEncoderOutput:
+    def encode(self, x: torch.Tensor, state_condition=None, return_dict: bool = True) -> VQEncoderOutput:
         x = self.preprocess(x)
         h = self.encoder(x)
         # h = self.quant_conv(h)
         h = h.reshape(h.shape[0], -1)
+        condition = self._prepare_state_condition(state_condition, h.dtype)
+        if condition is not None:
+            h = h + condition
         if not return_dict:
             return (h,)
 
@@ -373,7 +487,13 @@ class ActionVQVAEPE(ModelMixin, ConfigMixin):
         return dec  # , commit_loss
 
     def forward(
-        self, sample: torch.Tensor, robot_type=None, frequency=None, return_dict: bool = True
+        self,
+        sample: torch.Tensor,
+        state_condition=None,
+        robot_type=None,
+        frequency=None,
+        return_dict: bool = True,
+        return_decoded: bool = False,
     ) -> Union[DecoderOutput, Tuple[torch.Tensor, ...]]:
         r"""
         Args:
@@ -386,14 +506,18 @@ class ActionVQVAEPE(ModelMixin, ConfigMixin):
                 If return_dict is True, a [`~models.autoencoders.vq_model.VQEncoderOutput`] is returned, otherwise a
                 plain `tuple` is returned.
         """
-        latents = self.encode(sample).latents
+        latents = self.encode(sample, state_condition=state_condition).latents
 
         B = latents.shape[0]  # B
         state_rep_flat = latents.view(latents.size(0), -1, latents.size(1))
-        state_rep_flat, vq_code, vq_loss_state = self.vq_layer(state_rep_flat)
+        state_rep_flat, vq_code, vq_loss_state = self.vq_layer(
+            state_rep_flat, freeze_codebook=self.freeze_codebook_updates
+        )
         state_vq = state_rep_flat.view(B, -1)
         dec = self.decode(state_vq, robot_type, frequency)
         recon_loss = torch.nn.MSELoss()(sample, dec)
         vq_loss_state = torch.sum(vq_loss_state)
         loss = recon_loss + vq_loss_state * 5
+        if return_decoded:
+            return vq_loss_state, recon_loss, loss, dec
         return vq_loss_state, recon_loss, loss

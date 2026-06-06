@@ -59,9 +59,25 @@ def train_action_vqvae(
         batch = next(train_dataloader_iterator)  # B,5,7
         with torch.cuda.amp.autocast(enabled=True, dtype=_dtype):
             act = batch["actions"]
-            commit_loss, rec_loss, total_loss = model(act)
+            state_condition = batch.get("state_condition")
+            target_state_condition = batch.get("target_state_condition")
+            commit_loss, rec_loss, total_loss = model(
+                act,
+                state_condition=state_condition,
+                target_state_condition=target_state_condition,
+            )
 
         loss_log = {"commit_loss": commit_loss, "rec_loss": rec_loss}
+        model_ref = model.module if hasattr(model, "module") else model
+        dynamics_loss = getattr(model_ref, "last_dynamics_loss", None)
+        if dynamics_loss is not None:
+            loss_log["dyn_loss"] = dynamics_loss
+        state_condition_reg_loss = getattr(model_ref, "last_state_condition_reg_loss", None)
+        if state_condition_reg_loss is not None:
+            loss_log["state_reg_loss"] = state_condition_reg_loss
+        state_condition_anchor_loss = getattr(model_ref, "last_state_condition_anchor_loss", None)
+        if state_condition_anchor_loss is not None:
+            loss_log["state_anchor_loss"] = state_condition_anchor_loss
 
         ###################################################################################################
         # The update of rec_loss
@@ -109,19 +125,23 @@ def train_action_vqvae(
             metric_logger.update(grad_norm=grad_norm)
 
         if is_main_process():
-            wandb.log(
-                {
-                    "train/commit_loss": commit_loss.item(),
-                    "train/rec_loss": rec_loss.item(),
-                    "train/total_loss": loss_value.item(),
-                    "train/lr": max_lr,
-                    "train/min_lr": min_lr,
-                    "train/weight_decay": weight_decay_value,
-                    "train/grad_norm": grad_norm,
-                    "train/loss_scale": loss_scale_value,
-                },
-                step=initial_global_step,
-            )
+            wandb_payload = {
+                "train/commit_loss": commit_loss.item(),
+                "train/rec_loss": rec_loss.item(),
+                "train/total_loss": loss_value.item(),
+                "train/lr": max_lr,
+                "train/min_lr": min_lr,
+                "train/weight_decay": weight_decay_value,
+                "train/grad_norm": grad_norm,
+                "train/loss_scale": loss_scale_value,
+            }
+            if dynamics_loss is not None:
+                wandb_payload["train/dyn_loss"] = dynamics_loss.item()
+            if state_condition_reg_loss is not None:
+                wandb_payload["train/state_reg_loss"] = state_condition_reg_loss.item()
+            if state_condition_anchor_loss is not None:
+                wandb_payload["train/state_anchor_loss"] = state_condition_anchor_loss.item()
+            wandb.log(wandb_payload, step=initial_global_step)
 
         if log_writer is not None:
             log_writer.update(**loss_log, head="train/loss")
@@ -166,8 +186,14 @@ def val_action_vqvae(model, val_dataloader, val_steps):
     total_val_num_batch = 0
     for val_batch_idx, val_batch in enumerate(val_dataloader):
         val_act = val_batch["actions"]
+        val_state_condition = val_batch.get("state_condition")
+        val_target_state_condition = val_batch.get("target_state_condition")
         with torch.no_grad():
-            val_commit_loss, val_rec_loss, val_total_loss = model(val_act)
+            val_commit_loss, val_rec_loss, val_total_loss = model(
+                val_act,
+                state_condition=val_state_condition,
+                target_state_condition=val_target_state_condition,
+            )
         total_val_num_batch += val_act.shape[0]
         total_val_loss += val_rec_loss.mean().item() * val_act.shape[0]
         if (val_batch_idx + 1) == val_steps:

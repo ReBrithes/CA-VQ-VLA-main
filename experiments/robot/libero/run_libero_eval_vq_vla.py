@@ -88,6 +88,12 @@ class GenerateConfig:
 
     window_size: int = 4
     vqvae_ckpt: str = ""
+    zero_anchor_state_condition: bool = True
+    use_adaptive_granularity: bool = False          # Enable uncertainty-driven active VQ group selection
+    adaptive_min_vq_groups: int = 1                 # Minimum active residual VQ groups when adaptive decoding is on
+    adaptive_max_vq_groups: int = -1                # -1 means use all groups as the maximum
+    adaptive_entropy_low: float = 0.2               # Entropy below this keeps the coarse budget
+    adaptive_entropy_high: float = 0.8              # Entropy above this uses the fine budget
 
     image_history_size: int = 1
     normalize_gripper: bool = True                   # Convert gripper action from [0,1] -> [-1,+1]
@@ -154,6 +160,8 @@ def eval_libero(cfg: GenerateConfig) -> None:
 
     # Start evaluation
     total_episodes, total_successes = 0, 0
+    adaptive_group_total, adaptive_group_count = 0, 0
+    adaptive_group_histogram = {}
     if cfg.max_tasks > 0:
         eval_tasks = min(cfg.max_tasks, num_tasks_in_suite)
         task_iter = range(eval_tasks)
@@ -185,6 +193,8 @@ def eval_libero(cfg: GenerateConfig) -> None:
 
             # Setup
             t = 0
+            episode_adaptive_group_total, episode_adaptive_group_count = 0, 0
+            episode_adaptive_group_histogram = {}
             replay_images = []
             if cfg.task_suite_name == "libero_spatial":
                 max_steps = 220  # longest training demo has 193 steps
@@ -240,6 +250,21 @@ def eval_libero(cfg: GenerateConfig) -> None:
                     task_description,
                     processor=processor,
                 )
+                if cfg.use_adaptive_granularity:
+                    active_groups = getattr(model, "last_adaptive_active_vq_groups", None)
+                    if active_groups is not None:
+                        for active_group_count in active_groups:
+                            active_group_count = int(active_group_count)
+                            adaptive_group_total += active_group_count
+                            adaptive_group_count += 1
+                            episode_adaptive_group_total += active_group_count
+                            episode_adaptive_group_count += 1
+                            adaptive_group_histogram[active_group_count] = (
+                                adaptive_group_histogram.get(active_group_count, 0) + 1
+                            )
+                            episode_adaptive_group_histogram[active_group_count] = (
+                                episode_adaptive_group_histogram.get(active_group_count, 0) + 1
+                            )
                 # Optionally normalize gripper action [0,1] -> [-1,+1] because the environment expects the latter.
                 if cfg.normalize_gripper:
                     actions = normalize_gripper_action(actions, binarize=cfg.binarize_gripper)
@@ -283,6 +308,14 @@ def eval_libero(cfg: GenerateConfig) -> None:
             log_file.write(f"Success: {done}\n")
             log_file.write(f"# episodes completed so far: {total_episodes}\n")
             log_file.write(f"# successes: {total_successes} ({total_successes / total_episodes * 100:.1f}%)\n")
+            if cfg.use_adaptive_granularity and episode_adaptive_group_count > 0:
+                episode_avg_groups = episode_adaptive_group_total / episode_adaptive_group_count
+                episode_group_histogram = dict(sorted(episode_adaptive_group_histogram.items()))
+                print(f"Episode adaptive active groups: avg={episode_avg_groups:.2f}, hist={episode_group_histogram}")
+                log_file.write(
+                    f"Episode adaptive active groups: avg={episode_avg_groups:.2f}, "
+                    f"hist={episode_group_histogram}\n"
+                )
             log_file.flush()
 
         # Log final results
@@ -290,26 +323,38 @@ def eval_libero(cfg: GenerateConfig) -> None:
         print(f"Current total success rate: {float(total_successes) / float(total_episodes)}")
         log_file.write(f"Current task success rate: {float(task_successes) / float(task_episodes)}\n")
         log_file.write(f"Current total success rate: {float(total_successes) / float(total_episodes)}\n")
+        if cfg.use_adaptive_granularity and adaptive_group_count > 0:
+            avg_groups = adaptive_group_total / adaptive_group_count
+            group_histogram = dict(sorted(adaptive_group_histogram.items()))
+            print(f"Current adaptive active groups: avg={avg_groups:.2f}, hist={group_histogram}")
+            log_file.write(f"Current adaptive active groups: avg={avg_groups:.2f}, hist={group_histogram}\n")
         log_file.flush()
         if cfg.use_wandb:
-            wandb.log(
-                {
-                    f"success_rate/{task_description}": float(task_successes) / float(task_episodes),
-                    f"num_episodes/{task_description}": task_episodes,
-                }
-            )
+            wandb_metrics = {
+                f"success_rate/{task_description}": float(task_successes) / float(task_episodes),
+                f"num_episodes/{task_description}": task_episodes,
+            }
+            if cfg.use_adaptive_granularity and adaptive_group_count > 0:
+                wandb_metrics["adaptive/avg_active_groups"] = adaptive_group_total / adaptive_group_count
+            wandb.log(wandb_metrics)
 
     # Save local log file
+    if cfg.use_adaptive_granularity and adaptive_group_count > 0:
+        avg_groups = adaptive_group_total / adaptive_group_count
+        group_histogram = dict(sorted(adaptive_group_histogram.items()))
+        print(f"Final adaptive active groups: avg={avg_groups:.2f}, hist={group_histogram}")
+        log_file.write(f"Final adaptive active groups: avg={avg_groups:.2f}, hist={group_histogram}\n")
     log_file.close()
 
     # Push total metrics and local log file to wandb
     if cfg.use_wandb:
-        wandb.log(
-            {
-                "success_rate/total": float(total_successes) / float(total_episodes),
-                "num_episodes/total": total_episodes,
-            }
-        )
+        wandb_metrics = {
+            "success_rate/total": float(total_successes) / float(total_episodes),
+            "num_episodes/total": total_episodes,
+        }
+        if cfg.use_adaptive_granularity and adaptive_group_count > 0:
+            wandb_metrics["adaptive/final_avg_active_groups"] = adaptive_group_total / adaptive_group_count
+        wandb.log(wandb_metrics)
         wandb.save(local_log_filepath)
 
 

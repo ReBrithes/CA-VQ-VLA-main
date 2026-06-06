@@ -38,10 +38,12 @@ OPENVLA_V01_SYSTEM_PROMPT = (
 
 
 def _load_vla_model(model_cls, pretrained_checkpoint: str, torch_dtype, load_in_8bit: bool, load_in_4bit: bool):
+    attn_implementation = os.environ.get("OPENVLA_ATTN_IMPLEMENTATION", "flash_attention_2")
+    attn_kwargs = {} if attn_implementation.lower() in {"", "none"} else {"attn_implementation": attn_implementation}
     try:
         return model_cls.from_pretrained(
             pretrained_checkpoint,
-            attn_implementation="flash_attention_2",
+            **attn_kwargs,
             torch_dtype=torch_dtype,
             load_in_8bit=load_in_8bit,
             load_in_4bit=load_in_4bit,
@@ -78,7 +80,11 @@ def get_vqvla(cfg):
         load_in_8bit=cfg.load_in_8bit,
         load_in_4bit=cfg.load_in_4bit,
     )
+    if hasattr(vla.vqvae_model.vqvae, "zero_anchor_state_condition"):
+        vla.vqvae_model.vqvae.zero_anchor_state_condition = getattr(cfg, "zero_anchor_state_condition", True)
     vla.vqvae_model.load_checkpoint(cfg.vqvae_ckpt)
+    if hasattr(vla.vqvae_model.vqvae, "zero_anchor_state_condition"):
+        vla.vqvae_model.vqvae.zero_anchor_state_condition = getattr(cfg, "zero_anchor_state_condition", True)
     vla.vqvae_model.vqvae.encoder.eval()
     vla.vqvae_model.vqvae.decoder.eval()
     vla.vqvae_model.vqvae.vq_layer.eval()
@@ -197,7 +203,7 @@ def crop_and_resize(image, crop_scale, batch_size):
     return image
 
 
-def get_vla_action(vla, processor, base_vla_name, obs, task_label, unnorm_key, center_crop=False):
+def get_vla_action(vla, processor, base_vla_name, obs, task_label, unnorm_key, center_crop=False, cfg=None):
     """Generates an action with the VLA policy."""
     if isinstance(obs["full_image"], list):
         image_array = np.array(obs["full_image"])
@@ -243,5 +249,14 @@ def get_vla_action(vla, processor, base_vla_name, obs, task_label, unnorm_key, c
     # Get action.
     # torch.cuda.empty_cache()
     # vla = vla.to(torch.float32)
-    action = vla.predict_action(**inputs, unnorm_key=unnorm_key, do_sample=False)
+    predict_kwargs = dict(unnorm_key=unnorm_key, do_sample=False)
+    if cfg is not None and getattr(cfg, "model_family", None) == "vqvla":
+        predict_kwargs.update(
+            use_adaptive_granularity=getattr(cfg, "use_adaptive_granularity", False),
+            adaptive_min_vq_groups=getattr(cfg, "adaptive_min_vq_groups", 1),
+            adaptive_max_vq_groups=getattr(cfg, "adaptive_max_vq_groups", -1),
+            adaptive_entropy_low=getattr(cfg, "adaptive_entropy_low", 0.2),
+            adaptive_entropy_high=getattr(cfg, "adaptive_entropy_high", 0.8),
+        )
+    action = vla.predict_action(**inputs, **predict_kwargs)
     return action

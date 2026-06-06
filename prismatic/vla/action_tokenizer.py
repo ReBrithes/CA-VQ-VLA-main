@@ -113,10 +113,10 @@ class VQVAEActionTokenizer:
             self.tokenizer.vocab_size - (self.offset * self.vqvae_model.vqvae.vqvae_groups + 1)
         )
 
-    def __call__(self, action: np.ndarray) -> Union[str, List[str]]:
+    def __call__(self, action: np.ndarray, state_condition=None) -> Union[str, List[str]]:
         """Clip & bin actions to *the last `n_bins` tokens* of the vocabulary (e.g., tokenizer.vocab[-256:])."""
-        discretized_action = self.vqvae_model.get_code(action)  # 1,4
-        offsets = torch.tensor([0, self.offset * 1, self.offset * 2, self.offset * 3]).to(discretized_action.device)
+        discretized_action = self.vqvae_model.get_code(action, state_condition=state_condition)  # 1,4
+        offsets = torch.arange(self.vqvae_model.token_num, device=discretized_action.device) * self.offset
         discretized_action = discretized_action + offsets
         # print(discretized_action)
         if len(discretized_action.shape) > 1:
@@ -128,15 +128,28 @@ class VQVAEActionTokenizer:
             return self.tokenizer.batch_decode((self.tokenizer.vocab_size - discretized_action - 1).tolist())
 
     def decode_token_ids_to_actions(
-        self, action_token_ids: np.ndarray, robot_type=None, control_frequency=None
+        self,
+        action_token_ids: np.ndarray,
+        robot_type=None,
+        control_frequency=None,
+        active_vq_groups=None,
     ) -> np.ndarray:
         discretized_actions = self.tokenizer.vocab_size - action_token_ids - 1
 
-        offsets = np.array([0, -self.offset * 1, -self.offset * 2, -self.offset * 3])
         discretized_actions = discretized_actions.reshape(-1, self.vqvae_model.token_num)
+        offsets = -self.offset * np.arange(self.vqvae_model.token_num)
         discretized_actions = discretized_actions + offsets
-        discretized_actions = np.clip(discretized_actions, a_min=0, a_max=self.offset - 1)
-        discretized_actions = torch.from_numpy(discretized_actions).to(self.vqvae_model.device)
+        if active_vq_groups is not None:
+            active_vq_groups = np.asarray(active_vq_groups)
+            if active_vq_groups.ndim == 0:
+                active_vq_groups = np.full(discretized_actions.shape[0], int(active_vq_groups))
+            for row_idx, active_groups in enumerate(active_vq_groups.astype(int)):
+                active_groups = int(np.clip(active_groups, 0, self.vqvae_model.token_num))
+                discretized_actions[row_idx, active_groups:] = -1
+
+        valid_codes = discretized_actions >= 0
+        discretized_actions = np.where(valid_codes, np.clip(discretized_actions, 0, self.offset - 1), -1)
+        discretized_actions = torch.from_numpy(discretized_actions).long().to(self.vqvae_model.device)
         output = self.vqvae_model.draw_code_forward(discretized_actions)  # b,laten_dim
         output = self.vqvae_model.get_action_from_latent(output, robot_type, control_frequency)
         return output

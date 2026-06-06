@@ -1,0 +1,84 @@
+[
+  {
+    "name": "E2 baseline 10k",
+    "path": "experiments/logs/e2_baseline_eval90_3trial/EVAL-libero_90-vqvla-2026_05_23-00_15_20--e2_baseline_90task_3trial.txt",
+    "success": 110,
+    "episodes": 270,
+    "rate": 0.4074074074074074,
+    "trials": [
+      {
+        "success": 42,
+        "episodes": 90,
+        "rate": 0.4666666666666667
+      },
+      {
+        "success": 40,
+        "episodes": 90,
+        "rate": 0.4444444444444444
+      },
+      {
+        "success": 28,
+        "episodes": 90,
+        "rate": 0.3111111111111111
+      }
+    ],
+    "mean_by_trial": 0.4074074074074074,
+    "std_by_trial_sample": 0.08413197549333738
+  },
+  {
+    "name": "E3 state-conditioned + E2 warm-start 10k",
+    "path": "experiments/logs/e3_e2warm_10k_eval90_3trial/EVAL-libero_90-vqvla-2026_05_21-15_37_18--e3_e2warm_10k_90task_3trial.txt",
+    "success": 166,
+    "episodes": 270,
+    "rate": 0.6148148148148148,
+    "trials": [
+      {
+        "success": 57,
+        "episodes": 90,
+        "rate": 0.6333333333333333
+      },
+      {
+        "success": 60,
+        "episodes": 90,
+        "rate": 0.6666666666666666
+      },
+      {
+        "success": 49,
+        "episodes": 90,
+        "rate": 0.5444444444444444
+      }
+    ],
+    "mean_by_trial": 0.6148148148148148,
+    "std_by_trial_sample": 0.06318045225641475,
+    "abs_improvement_vs_e2": 0.20740740740740743,
+    "rel_improvement_vs_e2": 0.5090909090909093
+  },
+  {
+    "name": "E3 state-conditioned + E2 warm-start 15k",
+    "path": "experiments/logs/e3_e2warm_15k_eval90_3trial/EVAL-libero_90-vqvla-2026_05_21-14_04_21--e3_e2warm_15k_90task_3trial.txt",
+    "success": 158,
+    "episodes": 270,
+    "rate": 0.5851851851851851,
+    "trials": [
+      {
+        "success": 57,
+        "episodes": 90,
+        "rate": 0.6333333333333333
+      },
+      {
+        "success": 55,
+        "episodes": 90,
+        "rate": 0.6111111111111112
+      },
+      {
+        "success": 46,
+        "episodes": 90,
+        "rate": 0.5111111111111111
+      }
+    ],
+    "mean_by_trial": 0.5851851851851851,
+    "std_by_trial_sample": 0.06510516974535907,
+    "abs_improvement_vs_e2": 0.17777777777777776,
+    "rel_improvement_vs_e2": 0.4363636363636363
+  }
+]

@@ -1,0 +1,27 @@
+{
+  "name": "vla-codex-chat",
+  "displayName": "VLA Codex Chat",
+  "description": "Simple VS Code extension that provides a Chat-like webview to call the local Codex CLI.",
+  "version": "0.0.1",
+  "publisher": "vqvla",
+  "engines": {"vscode": "^1.70.0"},
+  "activationEvents": ["onCommand:vlaCodex.openChat"],
+  "main": "./extension.js",
+  "categories": ["Other"],
+  "contributes": {
+    "commands": [
+      { "command": "vlaCodex.openChat", "title": "VLA: Open Codex Chat" }
+    ],
+    "configuration": {
+      "type": "object",
+      "title": "VLA Codex Chat",
+      "properties": {
+        "vlaCodex.pythonPath": {
+          "type": "string",
+          "default": "python3",
+          "description": "Python executable used to run the Codex CLI (vla-scripts/generate_with_codex.py)."
+        }
+      }
+    }
+  }
+}
